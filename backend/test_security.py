@@ -150,6 +150,15 @@ class SecurityTest(unittest.TestCase):
         self.assertNotIn("secret", res.text)
         self.assertEqual(set(uploads.glob("*")), before)
 
+    def test_voice_ids_cannot_change_the_address(self):
+        import providers
+        from unittest import mock
+        with mock.patch.object(providers.httpx, "post") as post:
+            for voice in ("../../user", "abcdefgh/../../user", "abcdefgh?x=1", "abcdefgh\n", ""):
+                with self.assertRaises(ValueError, msg=voice):
+                    providers._elevenlabs_voice("Hello", "key", voice)
+            post.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()

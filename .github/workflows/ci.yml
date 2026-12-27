@@ -45,7 +45,7 @@ jobs:
       - name: Unit and negative (security) tests
         run: STUDIO_NO_REFRESH=1 PYTHONPATH=backend python -m unittest discover -s backend -p 'test_*.py'
       - name: Known holes in Python packages
-        run: pipx run pip-audit -r requirements.txt
+        run: pipx run --python "$(which python)" pip-audit -r requirements.txt
       - name: Risky code patterns # B608 flags fixed column names; CodeQL follows real input into SQL
         run: pipx run bandit -q -r backend --skip B608 --severity-level medium --confidence-level medium
       - name: No recordings, databases or keys in the repository

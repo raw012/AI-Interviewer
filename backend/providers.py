@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from pathlib import Path
 from io import BytesIO
+import re
 import wave
 
 import httpx
@@ -356,6 +357,8 @@ def _groq_speech(text: str, api_key: str, voice: str) -> bytes:
 
 
 def _elevenlabs_voice(text: str, api_key: str, voice_id: str) -> bytes:
+    if not re.fullmatch(r"[A-Za-z0-9]{8,64}", voice_id):  # it becomes part of the address
+        raise ValueError("Unknown ElevenLabs voice")
     response = httpx.post(
         f"https://api.elevenlabs.io/v1/text-to-speech/{voice_id}",
         headers={"xi-api-key": api_key},

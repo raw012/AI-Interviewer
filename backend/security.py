@@ -10,16 +10,16 @@ from collections import defaultdict, deque
 from fastapi import HTTPException, Request, UploadFile
 
 # The studio runs a candidate's own code in a browser worker, which needs eval and Pyodide from jsDelivr.
-# Google sign-in needs accounts.google.com. Everything else must come from this site.
+# Google sign-in needs accounts.google.com; Cloudflare's visitor statistics need cloudflareinsights.com. Everything else must come from this site.
 CONTENT_SECURITY_POLICY = "; ".join([
     "default-src 'self'",
-    "script-src 'self' 'unsafe-eval' blob: https://cdn.jsdelivr.net/pyodide/ https://accounts.google.com/gsi/client",
+    "script-src 'self' 'unsafe-eval' blob: https://cdn.jsdelivr.net/pyodide/ https://accounts.google.com/gsi/client https://static.cloudflareinsights.com",
     "worker-src 'self' blob:",
     "style-src 'self' 'unsafe-inline' https://accounts.google.com/gsi/style",
     "img-src 'self' data: blob: https://*.googleusercontent.com",
     "media-src 'self' data: blob:",
     "font-src 'self' data:",
-    "connect-src 'self' blob: https://cdn.jsdelivr.net/pyodide/ https://accounts.google.com/gsi/",
+    "connect-src 'self' blob: https://cdn.jsdelivr.net/pyodide/ https://accounts.google.com/gsi/ https://cloudflareinsights.com",
     "frame-src https://accounts.google.com/gsi/",
     "frame-ancestors 'none'",
     "object-src 'none'",

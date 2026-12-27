@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
 from io import BytesIO
+import logging
 import os
 import uuid
 from pathlib import Path
@@ -12,13 +13,18 @@ from dotenv import load_dotenv
 
 load_dotenv()
 
-from fastapi import Depends, FastAPI, File, Header, HTTPException, UploadFile
+from fastapi import Depends, FastAPI, File, HTTPException, Request, Response, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 from pypdf import PdfReader
 
+from deps import current_user, optional_voice_key, provider_runtime, resolved_api_key, server_fallback_available
 from evaluator import analyze_recording, score_answer, update_interview_summary
-from providers import PROVIDERS, complete_text, test_provider, verification_failure_message
+from providers import PROVIDERS, complete_text, synthesize_question, test_provider, verification_failure_message
+from security import (
+    add_security_headers, docs_urls, login_account, login_pair, login_visitor, new_accounts,
+    read_upload, visitor,
+)
 from speech import extract_audio, transcribe_audio
 from storage import (
     api_key_for_user,
@@ -58,16 +64,26 @@ from storage import (
 )
 
 
-app = FastAPI(title="AI Interview Coach")
+log = logging.getLogger("interviewer")
+app = FastAPI(title="AI Interview Coach", **docs_urls())
+app.middleware("http")(add_security_headers)
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["http://localhost:3000", "http://127.0.0.1:3000"],
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_origins=[
+        "http://localhost:3000",
+        "http://127.0.0.1:3000",
+        *[o.strip() for o in os.getenv("ALLOWED_ORIGINS", "").split(",") if o.strip()],
+    ],
+    allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE"],
+    allow_headers=["Authorization", "Content-Type"],
 )
 
 init_db()
+
+from studio import init_studio_data, router as studio_router  # noqa: E402
+
+init_studio_data()
+app.include_router(studio_router)
 
 sessions: dict[str, dict] = {}
 ALLOWED_DURATIONS = {30, 60}
@@ -121,30 +137,6 @@ def topic_for_user(user_id: str, key: str) -> dict | None:
     return next((item for item in topic_catalog(user_id) if item["key"] == key), None)
 
 
-# Prefer the user's saved key, then the server's fallback key.
-def resolved_api_key(user_id: str, provider: str = "groq") -> str:
-    personal_key = api_key_for_user(user_id, provider)
-    environment_key = os.getenv(f"{provider.upper()}_API_KEY", "").strip()
-    key = personal_key or environment_key
-    if not key or key == "paste_your_new_groq_api_key_here":
-        raise HTTPException(
-            status_code=400,
-            detail=f"Configure a {PROVIDERS[provider]['name']} API key in API Settings",
-        )
-    return key
-
-
-# Resolve the active provider and key for text or transcription.
-def provider_runtime(user_id: str, capability: str) -> tuple[str, str]:
-    settings = provider_settings(user_id)
-    provider = settings[
-        "transcription_provider" if capability == "transcription" else "llm_provider"
-    ]
-    if provider not in PROVIDERS or not PROVIDERS[provider].get(capability if capability == "transcription" else "chat"):
-        raise HTTPException(status_code=400, detail=f"Selected provider cannot perform {capability}")
-    return provider, resolved_api_key(user_id, provider)
-
-
 # Return a timezone-aware timestamp for interview deadlines.
 def utc_now() -> datetime:
     return datetime.now(timezone.utc)
@@ -153,16 +145,6 @@ def utc_now() -> datetime:
 # Clamp the interview countdown to zero.
 def seconds_remaining(session: dict) -> int:
     return max(0, int((session["deadline_at"] - utc_now()).total_seconds()))
-
-
-# Authenticate a bearer token on protected routes.
-def current_user(authorization: str | None = Header(default=None)) -> dict:
-    if not authorization or not authorization.startswith("Bearer "):
-        raise HTTPException(status_code=401, detail="Please sign in")
-    user = user_for_token(authorization.removeprefix("Bearer ").strip())
-    if not user:
-        raise HTTPException(status_code=401, detail="Session expired. Please sign in again")
-    return user
 
 
 # Pair a new bearer token with safe account fields.
@@ -177,6 +159,12 @@ def extract_resume_text(pdf: bytes) -> str:
         return "\n".join((page.extract_text() or "").strip() for page in reader.pages).strip()
     except Exception as exc:
         raise HTTPException(status_code=400, detail="Unable to read this PDF resume") from exc
+
+
+# Recordings are deleted as soon as they are transcribed; only the text is kept.
+def remove_recording(path: str) -> None:
+    for name in {Path(path), Path(path).with_suffix(".wav")}:
+        name.unlink(missing_ok=True)
 
 
 # Reject unknown sessions or sessions owned by another account.
@@ -195,7 +183,9 @@ def health() -> dict:
 
 @app.post("/auth/register")
 # Create an account and return its first session token.
-def register(request: dict) -> dict:
+def register(request: dict, http: Request) -> dict:
+    new_accounts.check(visitor(http))
+    new_accounts.add(visitor(http))
     try:
         user = create_user(
             str(request.get("email", "")),
@@ -209,12 +199,18 @@ def register(request: dict) -> dict:
 
 @app.post("/auth/login")
 # Authenticate an existing account.
-def login(request: dict) -> dict:
-    user = authenticate_user(
-        str(request.get("email", "")), str(request.get("password", ""))
-    )
+def login(request: dict, http: Request) -> dict:
+    email = str(request.get("email", "")).strip().lower()[:320]
+    limits = [(login_pair, f"{visitor(http)} {email}"), (login_visitor, visitor(http)), (login_account, email)]
+    for limiter, key in limits:
+        limiter.check(key)
+    user = authenticate_user(email, str(request.get("password", "")))
     if not user:
+        for limiter, key in limits:
+            limiter.add(key)
+        log.warning("failed sign-in from %s", visitor(http))
         raise HTTPException(status_code=401, detail="Incorrect email or password")
+    login_pair.clear(limits[0][1])
     return token_response(user)
 
 
@@ -262,11 +258,9 @@ async def upload_resume(
     filename = os.path.basename(file.filename or "resume.pdf")
     if not filename.lower().endswith(".pdf"):
         raise HTTPException(status_code=400, detail="Only PDF resumes are supported")
-    payload = await file.read()
+    payload = await read_upload(file, MAX_RESUME_BYTES, "Resume must be 20 MB or smaller")
     if not payload.startswith(b"%PDF-"):
         raise HTTPException(status_code=400, detail="The uploaded file is not a PDF")
-    if len(payload) > MAX_RESUME_BYTES:
-        raise HTTPException(status_code=413, detail="Resume must be 20 MB or smaller")
     text = extract_resume_text(payload)
     if not text:
         raise HTTPException(
@@ -369,7 +363,7 @@ def get_provider_settings(user: dict = Depends(current_user)) -> dict:
     providers = []
     for key, metadata in PROVIDERS.items():
         status = api_key_status(user["id"], key)
-        environment_key = os.getenv(f"{key.upper()}_API_KEY", "").strip()
+        environment_key = os.getenv(f"{key.upper()}_API_KEY", "").strip() if key != "elevenlabs" else ""
         providers.append(
             {
                 "key": key,
@@ -474,11 +468,9 @@ async def recording_review(
     suffix = os.path.splitext(filename)[1].lower()
     if suffix not in MEDIA_SUFFIXES:
         raise HTTPException(status_code=400, detail="Unsupported audio or video format")
-    payload = await file.read()
+    payload = await read_upload(file, MAX_RECORDING_BYTES, "Recording must be 200 MB or smaller")
     if not payload:
         raise HTTPException(status_code=400, detail="The recording is empty")
-    if len(payload) > MAX_RECORDING_BYTES:
-        raise HTTPException(status_code=413, detail="Recording must be 200 MB or smaller")
 
     uploads_dir = os.path.join(os.path.dirname(__file__), "uploads")
     os.makedirs(uploads_dir, exist_ok=True)
@@ -495,7 +487,10 @@ async def recording_review(
             transcript, memory_context(user["id"]), llm_key, llm_provider
         )
     except Exception as exc:
-        raise HTTPException(status_code=500, detail=f"Recording review failed: {exc}") from exc
+        log.exception("recording review failed")
+        raise HTTPException(status_code=500, detail="We couldn't review that recording. Please try again.") from exc
+    finally:
+        remove_recording(media_path)
 
     session_id = str(uuid.uuid4())
     now = utc_now()
@@ -529,8 +524,6 @@ async def recording_review(
             "question": str(item.get("question", "Unclear question")),
             "transcript": str(item.get("answer", "Answer unclear in recording")),
             "evaluation": evaluation,
-            "video_path": media_path,
-            "audio_path": audio_path,
         }
         session["history"].append(entry)
         answer_id = save_answer(user["id"], session_id, entry, evaluation["detected_topic"])
@@ -624,6 +617,33 @@ def cancel_active_interview(
     return {"ok": True}
 
 
+@app.get("/speech/{session_id}/question")
+# Read the current question aloud, reusing its audio when the user presses replay.
+def question_speech(session_id: str, user: dict = Depends(current_user)) -> Response:
+    session = owned_session(session_id, user["id"])
+    question = session["current_question"]
+    cached = session.get("question_speech")
+    if not cached or cached["question"] != question:
+        try:
+            audio, media_type, provider = synthesize_question(
+                question,
+                optional_voice_key(user["id"], "groq"),
+                optional_voice_key(user["id"], "elevenlabs"),
+            )
+        except Exception as error:
+            raise HTTPException(
+                status_code=503,
+                detail="Voice is unavailable right now. You can still read and answer the question.",
+            ) from error
+        cached = {"question": question, "audio": audio, "media_type": media_type, "provider": provider}
+        session["question_speech"] = cached
+    return Response(
+        content=cached["audio"],
+        media_type=cached["media_type"],
+        headers={"Cache-Control": "private, no-store", "X-Voice-Provider": cached["provider"]},
+    )
+
+
 @app.post("/upload/{session_id}")
 # Save a recorded answer, evaluate it, and decide whether to continue.
 async def upload_answer(
@@ -633,12 +653,13 @@ async def upload_answer(
     user: dict = Depends(current_user),
 ) -> dict:
     session = owned_session(session_id, user["id"])
+    payload = await read_upload(file, MAX_RECORDING_BYTES, "Recording must be 200 MB or smaller")
     os.makedirs("videos", exist_ok=True)
     video_path = f"videos/{uuid.uuid4()}.webm"
 
     try:
         with open(video_path, "wb") as output:
-            output.write(await file.read())
+            output.write(payload)
         audio_path = extract_audio(video_path)
         transcription_provider, transcription_key = provider_runtime(user["id"], "transcription")
         llm_provider, llm_key = provider_runtime(user["id"], "llm")
@@ -657,8 +678,6 @@ async def upload_answer(
             "question": question,
             "transcript": transcript,
             "evaluation": evaluation,
-            "video_path": video_path,
-            "audio_path": audio_path,
         }
 
         try:
@@ -667,7 +686,7 @@ async def upload_answer(
                 llm_key, llm_provider,
             )
         except Exception as summary_error:
-            print(f"Error updating interview summary: {summary_error}")
+            log.warning("interview summary failed: %s", type(summary_error).__name__)
             fallback = (
                 f"Q: {question}\nAnswer summary: {transcript[:500]}\n"
                 f"Score: {evaluation.get('score', 0)}; "
@@ -721,8 +740,10 @@ async def upload_answer(
     except HTTPException:
         raise
     except Exception as exc:
-        print(f"Error processing upload: {exc}")
-        raise HTTPException(status_code=500, detail=f"Processing failed: {exc}") from exc
+        log.exception("answer processing failed")
+        raise HTTPException(status_code=500, detail="We couldn't process that answer. Please try again.") from exc
+    finally:
+        remove_recording(video_path)
 
 
 # Build bounded prompt context and request the next interview question.

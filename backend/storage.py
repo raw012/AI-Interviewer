@@ -16,7 +16,8 @@ from cryptography.fernet import Fernet, InvalidToken
 
 DATA_DIR = Path(__file__).resolve().parent / "data"
 DB_PATH = Path(os.getenv("AI_INTERVIEWER_DB", DATA_DIR / "interviewer.db"))
-PASSWORD_ITERATIONS = 260_000
+PASSWORD_ITERATIONS = 600_000  # OWASP's minimum for PBKDF2-SHA256; older hashes are upgraded at sign-in
+MIN_PASSWORD_LENGTH = 10
 SECRET_KEY_PATH = DATA_DIR / ".secret_key"
 
 
@@ -38,8 +39,10 @@ def connection() -> sqlite3.Connection:
 def _cipher() -> Fernet:
     DATA_DIR.mkdir(parents=True, exist_ok=True)
     if not SECRET_KEY_PATH.exists():
-        SECRET_KEY_PATH.write_bytes(Fernet.generate_key())
-        SECRET_KEY_PATH.chmod(0o600)
+        # Created private from the start, so there is no moment when others can read it.
+        handle = os.open(SECRET_KEY_PATH, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(handle, "wb") as out:
+            out.write(Fernet.generate_key())
     return Fernet(SECRET_KEY_PATH.read_bytes().strip())
 
 
@@ -173,6 +176,10 @@ def init_db() -> None:
             db.execute(
                 "ALTER TABLE memory_items ADD COLUMN is_demo INTEGER NOT NULL DEFAULT 0"
             )
+        # Studio tables live in their own module; imported lazily to avoid a cycle.
+        from studio_store import init_studio
+
+        init_studio(db)
 
 
 # Derive a salted password hash for storage and comparison.
@@ -194,24 +201,32 @@ def _password_valid(password: str, encoded: str) -> bool:
         return False
 
 
+_DUMMY_HASH = _password_hash(secrets.token_hex(16))
+
+
 # Return only safe account fields to API callers.
 def _public_user(row: sqlite3.Row) -> dict:
     return {"id": row["id"], "email": row["email"], "name": row["name"]}
 
 
+# Length is what matters most; the upper bound stops huge inputs from tying up the server.
+def check_password(password: str) -> None:
+    if not MIN_PASSWORD_LENGTH <= len(password) <= 256:
+        raise ValueError(f"Use a password of {MIN_PASSWORD_LENGTH} to 256 characters")
+
+
 # Insert a new account after validating its credentials.
 def create_user(email: str, password: str, name: str = "") -> dict:
     email = email.strip().lower()
-    if "@" not in email:
+    if "@" not in email or len(email) > 320:
         raise ValueError("Please enter a valid email address")
-    if len(password) < 6:
-        raise ValueError("Password must contain at least 6 characters")
+    check_password(password)
     user_id = uuid.uuid4().hex
     try:
         with connection() as db:
             db.execute(
                 "INSERT INTO users(id,email,password_hash,name,created_at) VALUES(?,?,?,?,?)",
-                (user_id, email, _password_hash(password), name.strip(), now_iso()),
+                (user_id, email, _password_hash(password), name.strip()[:80], now_iso()),
             )
             row = db.execute("SELECT * FROM users WHERE id=?", (user_id,)).fetchone()
     except sqlite3.IntegrityError as exc:
@@ -225,7 +240,14 @@ def authenticate_user(email: str, password: str) -> dict | None:
         row = db.execute(
             "SELECT * FROM users WHERE email=?", (email.strip().lower(),)
         ).fetchone()
-    return _public_user(row) if row and _password_valid(password, row["password_hash"]) else None
+    # Check against a dummy hash for unknown emails, so timing doesn't reveal who has an account.
+    stored = row["password_hash"] if row and row["password_hash"] else _DUMMY_HASH
+    if len(password) > 256 or not _password_valid(password, stored) or not row or stored is _DUMMY_HASH:
+        return None
+    if int(stored.split("$", 1)[0]) < PASSWORD_ITERATIONS:
+        with connection() as db:
+            db.execute("UPDATE users SET password_hash=? WHERE id=?", (_password_hash(password), row["id"]))
+    return _public_user(row)
 
 
 # Create a time-limited bearer token for an account.
@@ -262,7 +284,7 @@ def save_resume(user_id: str, filename: str, pdf: bytes, extracted_text: str) ->
                VALUES(?,?,?,?,?)
                ON CONFLICT(user_id) DO UPDATE SET filename=excluded.filename,
                pdf=excluded.pdf, extracted_text=excluded.extracted_text,
-               updated_at=excluded.updated_at""",
+               updated_at=excluded.updated_at, digest_json=''""",
             (user_id, filename, pdf, extracted_text, now_iso()),
         )
 
